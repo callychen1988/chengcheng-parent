@@ -11,9 +11,17 @@ const mediaDb = (() => new Promise((resolve, reject) => {
   r.onerror = () => reject(r.error);
 }))();
 
-const state = JSON.parse(localStorage.getItem(META_KEY) || 'null') || { records: [], lastImportedAt: null };
+const state = JSON.parse(localStorage.getItem(META_KEY) || 'null') || {};
+state.records = state.records || [];
+state.points = state.points || [];
+state.reviews = state.reviews || [];
 
-const save = () => localStorage.setItem(META_KEY, JSON.stringify({ records: state.records, lastImportedAt: state.lastImportedAt }));
+const save = () => localStorage.setItem(META_KEY, JSON.stringify({
+  records: state.records,
+  points: state.points,
+  reviews: state.reviews,
+  lastImportedAt: state.lastImportedAt
+}));
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -63,6 +71,7 @@ function normalize(item) {
     photoId: item.photoId || null,
     audioId: item.audioId || null,
     knowledge: item.knowledge || '',
+    pointId: item.pointId || '',
     errorType: item.errorType || '',
     status: item.status || '待确认',
     reviewDate: item.reviewDate || '',
@@ -81,6 +90,204 @@ function classify(record) {
   return record.subject || '待归类';
 }
 
+/* ========== 知识点档案 ========== */
+
+const INTERVALS = [1, 3, 7, 14, 30];
+const RESULT_KINDS = ['会了', '提示后会', '还不会'];
+
+const pad2 = n => String(n).padStart(2, '0');
+const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+
+function addDays(base, n) {
+  const d = new Date(`${base || todayISO()}T00:00:00`);
+  d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function dayGap(a, b) {
+  if (!a || !b) return 0;
+  return Math.round((new Date(`${b}T00:00:00`) - new Date(`${a}T00:00:00`)) / 86400000);
+}
+
+/* 记录里的日期是「11月28日」，转成 ISO；跨年时退到去年 */
+function recDate(record) {
+  const m = String(record.date || '').match(/(\d{1,2})\s*月\s*(\d{1,2})/);
+  if (m) {
+    const y = new Date().getFullYear();
+    const iso = `${y}-${pad2(m[1])}-${pad2(m[2])}`;
+    return dayGap(iso, todayISO()) < 0 ? `${y - 1}-${pad2(m[1])}-${pad2(m[2])}` : iso;
+  }
+  if (record.importedAt) return String(record.importedAt).slice(0, 10);
+  return todayISO();
+}
+
+const cleanKey = s => String(s || '').replace(/\s+/g, '').replace(/[·・•.\-—_/\\]/g, '').toLowerCase();
+
+function pointIdOf(subject, name) {
+  const key = `${cleanKey(subject)}|${cleanKey(name)}`;
+  let h = 5381;
+  for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) | 0;
+  return 'p' + Math.abs(h).toString(36);
+}
+
+function findPoint(name, subject) {
+  const k = cleanKey(name);
+  if (!k) return null;
+  return state.points.find(p => cleanKey(p.name) === k && p.subject === subject)
+      || state.points.find(p => cleanKey(p.name) === k)
+      || null;
+}
+
+/* 名称统一成「叶名 + 上级」：四年级上·除法·余数处理 → 余数处理 / 除法 */
+function splitName(raw) {
+  const parts = String(raw || '').replace(/^新建[:：]\s*/, '').split(/[·・\/]/).map(x => x.trim()).filter(Boolean);
+  return {
+    leaf: parts.length ? parts[parts.length - 1] : '',
+    parent: parts.length > 1 ? parts[parts.length - 2] : '',
+    parts
+  };
+}
+
+function ensurePoint(name, subject, parent, firstSeen) {
+  if (!cleanKey(name)) return null;
+  const hit = findPoint(name, subject);
+  if (hit) {
+    if (firstSeen && (!hit.firstSeen || firstSeen < hit.firstSeen)) hit.firstSeen = firstSeen;
+    if (!hit.parent && parent) hit.parent = parent;
+    return hit;
+  }
+  const id = pointIdOf(subject, name);
+  const same = state.points.find(p => p.id === id);
+  if (same) return same;
+  const start = firstSeen || todayISO();
+  const point = {
+    id,
+    name: String(name).trim(),
+    subject: subject || '待整理',
+    parent: parent || '',
+    firstSeen: start,
+    recordIds: [],
+    stage: 0,
+    interval: INTERVALS[0],
+    nextReview: addDays(start, INTERVALS[0]),
+    nextReviewManual: false,
+    lastResult: '',
+    lastReviewAt: '',
+    mastery: '待观察',
+    archived: false
+  };
+  state.points.push(point);
+  return point;
+}
+
+function sortPoints() {
+  state.points.sort((a, b) => String(a.firstSeen || '').localeCompare(String(b.firstSeen || '')));
+  state.points.forEach(p => { p.recordIds = (p.recordIds || []).filter((id, i, arr) => arr.indexOf(id) === i); });
+}
+
+/* 改名后旧档案可能变成空壳：没有记录也没有复习历史的，直接清掉 */
+function prunePoints() {
+  state.points = state.points.filter(p => (p.recordIds || []).length > 0 || state.reviews.some(r => r.pointId === p.id));
+}
+
+function linkRecord(record, point) {
+  if (!record || !point) return;
+  record.pointId = point.id;
+  state.points.forEach(p => { if (p.id !== point.id) p.recordIds = (p.recordIds || []).filter(id => id !== record.id); });
+  if (!point.recordIds.includes(record.id)) point.recordIds.push(record.id);
+  const d = recDate(record);
+  if (!point.firstSeen || d < point.firstSeen) point.firstSeen = d;
+}
+
+/* 一条记录挂到知识点上：优先用 AI 的归并结果，其次用表单里填的文本 */
+function attachPoint(record) {
+  const ai = record.ai || {};
+  const source = String(ai.point || record.knowledge || '').trim();
+  if (!source) return null;
+  const { leaf, parent } = splitName(source);
+  const point = ensurePoint(leaf, record.subject, String(ai.pointParent || '').trim() || parent, recDate(record));
+  linkRecord(record, point);
+  if (!record.knowledge) record.knowledge = leaf;
+  sortPoints();
+  prunePoints();
+  save();
+  renderToday();
+  renderPoints();
+  return point;
+}
+
+/* 老数据迁移：没有 pointId 的记录按现有文本建档案 */
+function rebuildPoints() {
+  let changed = 0;
+  for (const r of state.records) {
+    if (r.pointId && state.points.some(p => p.id === r.pointId)) continue;
+    const source = String((r.ai && (r.ai.point || r.ai.knowledge)) || r.knowledge || '').trim();
+    if (!source) continue;
+    const { leaf, parent } = splitName(source);
+    if (!leaf) continue;
+    const point = ensurePoint(leaf, r.subject, parent, recDate(r));
+    if (!point) continue;
+    linkRecord(r, point);
+    /* 家长之前手动排过的复习日期，迁移时继承，不要重置成「首次发现 +1 天」 */
+    const manual = /^\d{4}-\d{2}-\d{2}$/.test(r.reviewDate || '') ? r.reviewDate : '';
+    if (manual && !point.lastResult && (!point.nextReviewManual || manual < point.nextReview)) {
+      point.nextReview = manual;
+      point.nextReviewManual = true;
+    }
+    changed++;
+  }
+  sortPoints();
+  prunePoints();
+  if (changed) save();
+  return changed;
+}
+
+const pointOf = record => state.points.find(p => p.id === record.pointId) || null;
+
+const duePoints = () => {
+  const t = todayISO();
+  return state.points
+    .filter(p => !p.archived && p.nextReview && p.nextReview <= t)
+    .sort((a, b) => String(a.nextReview).localeCompare(String(b.nextReview)));
+};
+
+const recordsOfPoint = point => (point.recordIds || [])
+  .map(id => state.records.find(r => r.id === id))
+  .filter(Boolean)
+  .sort((a, b) => recDate(a).localeCompare(recDate(b)));
+
+/* 间隔由「这次的结果」决定，不是由第几轮决定 */
+function recordReview(point, result, note) {
+  if (!point || !RESULT_KINDS.includes(result)) return;
+  const today = todayISO();
+  state.reviews.push({ id: `r${Date.now()}`, pointId: point.id, date: today, result, note: note || '' });
+  if (result === '会了') point.stage = Math.min(point.stage + 1, INTERVALS.length - 1);
+  else if (result === '还不会') point.stage = 0;
+  point.interval = INTERVALS[point.stage];
+  point.nextReview = addDays(today, point.interval);
+  point.nextReviewManual = false;
+  point.lastResult = result;
+  point.lastReviewAt = today;
+  point.mastery = masteryOf(point);
+  save();
+  renderToday();
+  renderPoints();
+  toast(result === '会了' ? `「${point.name}」下次 ${fmtDate(point.nextReview)} 再看` : '没关系，明天再看一次');
+}
+
+function masteryOf(point) {
+  const last = point.lastResult;
+  if (last === '还不会') return '不稳';
+  if (point.stage >= 4 && last === '会了') return '已掌握';
+  if (point.stage >= 2 && last === '会了') return '基本掌握';
+  if (point.stage >= 1) return '有进步';
+  return '待观察';
+}
+
+const reviewsOf = point => state.reviews
+  .filter(r => r.pointId === point.id)
+  .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+
 function deriveSuggestion() {
   const pending = state.records.filter(r => r.status === '待确认');
   if (!state.records.length) return '等澄澄的第一份周记录进来，再一起看看变化。';
@@ -92,21 +299,136 @@ function deriveSuggestion() {
 }
 
 function renderDashboard() {
-  const records = state.records;
-  const pending = records.filter(r => r.status === '待确认').length;
-  const review = records.filter(r => r.status === '待复习' || (r.reviewDate && r.reviewDate <= new Date().toISOString().slice(0, 10))).length;
-  const confirmed = records.filter(r => r.status !== '待确认').length;
-  document.getElementById('recordCount').textContent = records.length;
-  document.getElementById('metrics').innerHTML = `<div class="metric"><b>${records.length}</b><span>累计记录</span></div><div class="metric"><b>${pending}</b><span>待家长确认</span></div><div class="metric"><b>${review}</b><span>需要复习</span></div><div class="metric"><b>${confirmed}</b><span>已完成整理</span></div>`;
-  const counts = Object.entries(records.reduce((a, r) => (a[classify(r)] = (a[classify(r)] || 0) + 1, a), {})).sort((a, b) => b[1] - a[1]);
-  document.getElementById('weeklyFinding').innerHTML = records.length
-    ? `目前最常见的是“${esc(counts[0]?.[0] || '待归类')}”，共有 ${counts[0]?.[1] || 0} 条。重点先看她是否开始能说出自己的思路。`
-    : '还没有导入记录。把 iPad 上本周导出的 .ccgrowth 文件放进来，就可以开始整理。';
-  document.getElementById('nextSuggestion').textContent = deriveSuggestion();
-  document.getElementById('noWorry').textContent = records.length
-    ? '偶尔一次计算错误，不急着贴标签；先看同类问题是否重复出现。'
-    : '不用提前建立完整知识点库，真实记录会慢慢长出来。';
+  document.getElementById('recordCount').textContent = state.records.length;
+  renderToday();
+  renderPoints();
   syncRecordCount();
+}
+
+/* ========== 今天该复习 ========== */
+
+function renderToday() {
+  const list = document.getElementById('reviewList');
+  if (!list) return;
+  const sum = document.getElementById('todaySummary');
+  const note = document.getElementById('todayNote');
+  const due = duePoints();
+  const pending = state.records.filter(r => r.status === '待确认').length;
+  const observing = state.points.filter(p => !p.archived && p.mastery !== '已掌握').length;
+
+  if (note) note.textContent = due.length ? `到期 ${due.length} 个` : '今天没有到期';
+
+  if (sum) {
+    let line;
+    if (!state.records.length) line = '还没有导入记录。从 iPad 导出一次，就会有第一条知识点。';
+    else if (due.length) line = `今天有 ${due.length} 个知识点到了该看的时候，挑 1–2 个就够，不必一次做完。`;
+    else if (pending) line = `有 ${pending} 条记录等着你确认，AI 的初稿已经填在下面了。`;
+    else if (observing) line = `今天不用复习。还有 ${observing} 个知识点在观察中，等它们到期会自动出现在这里。`;
+    else line = '今天不用复习。';
+    sum.innerHTML = `<span>${esc(line)}</span>${due.length ? '<button class="text-link" data-scroll="pointsSection">看档案 →</button>' : ''}`;
+    const jump = sum.querySelector('[data-scroll]');
+    if (jump) jump.onclick = () => document.getElementById('pointsSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  if (!due.length) {
+    list.innerHTML = '';
+    return;
+  }
+
+  list.innerHTML = due.map(point => {
+    const recs = recordsOfPoint(point);
+    const why = point.lastResult
+      ? `上次 ${fmtDate(point.lastReviewAt)}「${point.lastResult}」· 已隔 ${dayGap(point.lastReviewAt, todayISO())} 天 · 共 ${recs.length} 条错题`
+      : `首次发现 ${fmtDate(point.firstSeen)} · 共 ${recs.length} 条错题`;
+    return `<article class="review-card" data-point="${esc(point.id)}">
+      <div class="review-main">
+        <div class="review-top"><span class="review-subject">${esc(point.subject)}</span>${point.parent ? `<span class="review-path">${esc(point.parent)}</span>` : ''}</div>
+        <h3>${esc(point.name)}</h3>
+        <p class="review-why">${esc(why)}</p>
+      </div>
+      <div class="review-actions">
+        <button class="rbtn ok" data-result="会了">会了</button>
+        <button class="rbtn half" data-result="提示后会">提示后会</button>
+        <button class="rbtn miss" data-result="还不会">还不会</button>
+        <button class="rbtn ghost" data-reschedule>改日期</button>
+      </div>
+    </article>`;
+  }).join('');
+
+  list.querySelectorAll('.review-card').forEach(card => {
+    const point = state.points.find(p => p.id === card.dataset.point);
+    if (!point) return;
+    card.querySelectorAll('[data-result]').forEach(btn => {
+      btn.onclick = () => recordReview(point, btn.dataset.result);
+    });
+    const reschedule = card.querySelector('[data-reschedule]');
+    if (reschedule) reschedule.onclick = () => {
+      const input = document.createElement('input');
+      input.type = 'date';
+      input.className = 'review-date';
+      input.value = point.nextReview || todayISO();
+      input.onchange = () => {
+        if (!input.value) return;
+        point.nextReview = input.value;
+        point.nextReviewManual = true;
+        save();
+        renderToday();
+        renderPoints();
+        toast(`已改到 ${fmtDate(point.nextReview)}`);
+      };
+      reschedule.replaceWith(input);
+      try { input.showPicker(); } catch (e) { input.focus(); }
+    };
+  });
+}
+
+/* ========== 知识点档案 ========== */
+
+const masteryTone = m => m === '已掌握' || m === '基本掌握' ? 'green' : m === '不稳' ? 'warn' : '';
+
+function pointItemHtml(point) {
+  const recs = recordsOfPoint(point);
+  const lastRec = recs.length ? recDate(recs[recs.length - 1]) : '';
+  const open = (point.nextReview && point.nextReview <= todayISO()) || (lastRec && dayGap(lastRec, todayISO()) <= 10);
+  const lines = recs.map(r => {
+    const desc = (r.ai && r.ai.stuck) || r.errorType || String(r.text || '').slice(0, 24);
+    return `<li><span>${esc(fmtDate(recDate(r)))}</span><i></i><p>${esc(desc)}</p></li>`;
+  }).join('') || '<li class="none"><p>这条知识点还没有关联的错题</p></li>';
+  return `<div class="point-item${open ? ' open' : ''}" data-point-item="${esc(point.id)}">
+    <button class="point-head" data-point-toggle>
+      <span class="point-title"><b>${esc(point.name)}</b>${point.parent ? `<em>${esc(point.parent)}</em>` : ''}</span>
+      <span class="point-badges">
+        <span>${recs.length} 条</span>
+        <span class="pb ${masteryTone(point.mastery)}">${esc(point.mastery)}</span>
+        <span>${point.nextReview ? '下次 ' + esc(fmtDate(point.nextReview)) : '未排期'}${point.nextReviewManual ? ' ·改动' : ''}</span>
+      </span>
+    </button>
+    <ul class="point-timeline">${lines}</ul>
+  </div>`;
+}
+
+function renderPoints() {
+  const host = document.getElementById('pointTree');
+  if (!host) return;
+  const stats = document.getElementById('pointStats');
+  const points = state.points.filter(p => !p.archived);
+  const weekAgo = addDays(todayISO(), -7);
+  if (stats) {
+    stats.innerHTML = `<span><b>${points.filter(p => p.mastery !== '已掌握').length}</b> 个在跟</span><span><b>${points.filter(p => p.mastery === '已掌握').length}</b> 个已掌握</span><span>本周新增 <b>${points.filter(p => p.firstSeen >= weekAgo).length}</b></span>`;
+  }
+  if (!points.length) {
+    host.innerHTML = '<div class="empty-records">还没有知识点档案。导入记录后，AI 会把同类错题自动归到同一个知识点下。</div>';
+    return;
+  }
+  const bySubject = {};
+  points.forEach(p => { (bySubject[p.subject] = bySubject[p.subject] || []).push(p); });
+  host.innerHTML = Object.entries(bySubject).map(([subject, arr]) => {
+    const items = arr.slice().sort((a, b) => (b.recordIds || []).length - (a.recordIds || []).length).map(pointItemHtml).join('');
+    return `<div class="point-group"><div class="point-group-head"><b>${esc(subject)}</b><span>${arr.length} 个知识点</span></div>${items}</div>`;
+  }).join('');
+  host.querySelectorAll('[data-point-toggle]').forEach(btn => {
+    btn.onclick = () => btn.closest('.point-item').classList.toggle('open');
+  });
 }
 
 function statusLabel(status) {
@@ -166,6 +488,13 @@ function aiSystemPrompt() {
   ].join('\n');
 }
 
+function pointContext() {
+  const list = state.points.filter(p => !p.archived).slice(-40);
+  if (!list.length) return '知识点档案还是空的，这次需要新建一个。';
+  return '已有知识点（能对上就填这里的原名，不要造近义词；确实对不上才新建）：\n'
+    + list.map(p => `- ${p.subject}/${p.name}${p.parent ? `（属 ${p.parent}）` : ''}`).join('\n');
+}
+
 function aiUserPrompt(record) {
   const c = aiConf();
   const lines = [
@@ -175,6 +504,8 @@ function aiUserPrompt(record) {
     `孩子自己的反思：${record.text || '（没写）'}`,
     record.learning ? `她最后的理解：${record.learning}` : '',
     '',
+    pointContext(),
+    '',
     '请按下面的字段输出 JSON：',
     '{"see":"照片里是哪道题，转写要点（≤30字）",',
     ' "childAnswer":"她写的答案或做法（看不清就写 看不出）",',
@@ -183,7 +514,9 @@ function aiUserPrompt(record) {
     ' "causeCategory":"审题 或 概念 或 方法 或 计算 或 表达",',
     ' "gradeFit":"本册 或 前册欠账 或 略有超前",',
     ' "normality":"常见 或 偶发 或 需要专门补",',
-    ' "knowledge":"知识点，格式：四年级上·单元·知识点（≤16字）",',
+    ' "knowledge":"知识点全称，格式：单元·知识点（≤16字）",',
+    ' "point":"从上面清单里选的原名（≤10字）；清单里确实没有，才写新名称",',
+    ' "pointParent":"上级类别，例如 分数应用题（≤10字，可留空）",',
     ' "ask":"家长可以直接问出口的一句话（≤28字）",',
     ' "nextDays":3,',
     ' "confidence":"high 或 medium 或 low",',
@@ -374,7 +707,7 @@ async function runAiTask(record) {
   paintAiProgress();
   try {
     record.ai = await callAi(record);
-    save();
+    attachPoint(record);
     if (card && card.isConnected) {
       applyAiFields(card, record, false);
       aiPaint(card, record);
@@ -417,6 +750,15 @@ function adoptAi(card, record) {
   save();
   syncFieldsToCard(card, record);
   aiPaint(card, record);
+  if (record.knowledge) {
+    const { leaf, parent } = splitName(record.knowledge);
+    const point = ensurePoint(leaf, record.subject, parent, recDate(record));
+    if (point) linkRecord(record, point);
+    sortPoints();
+    save();
+    renderToday();
+    renderPoints();
+  }
   toast('已按 AI 初稿填好，核对后点“保存家长确认”');
 }
 
@@ -514,8 +856,16 @@ async function renderRecords(filter = 'all') {
       toast('已放入初步归类，请确认后保存');
     };
     card.querySelector('[data-save]').onclick = () => {
+      const before = r.knowledge;
       card.querySelectorAll('[data-field]').forEach(input => { r[input.dataset.field] = input.value; });
       r.confirmedAt = new Date().toISOString();
+      if (r.knowledge && r.knowledge !== before) {
+        const { leaf, parent } = splitName(r.knowledge);
+        const point = ensurePoint(leaf, r.subject, parent, recDate(r));
+        if (point) linkRecord(r, point);
+        sortPoints();
+        prunePoints();
+      }
       save(); renderDashboard(); renderRecords(filter);
       toast('这条记录已保存');
     };
@@ -539,6 +889,7 @@ async function importGrowth(file) {
     fresh.push(record);
   }
   state.lastImportedAt = new Date().toISOString();
+  rebuildPoints();
   save(); renderDashboard(); await renderRecords();
   if (fresh.length) {
     toast(`导入 ${fresh.length} 条，AI 正在逐条看`);
@@ -558,7 +909,15 @@ async function exportArchive() {
     delete copy.photoId; delete copy.audioId;
     records.push(copy);
   }
-  const blob = new Blob([JSON.stringify({ format: 'ccparent', version: 1, exportedAt: new Date().toISOString(), childLabel: '澄澄', records })], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify({
+    format: 'ccparent',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    childLabel: '澄澄',
+    records,
+    points: state.points,
+    reviews: state.reviews
+  })], { type: 'application/json' });
   const url = URL.createObjectURL(blob), a = document.createElement('a');
   a.href = url;
   a.download = `澄澄家长成长档案_${new Date().toISOString().slice(0, 10)}.ccparent`;
@@ -713,6 +1072,20 @@ document.getElementById('importInput').onchange = async e => {
         state.records.unshift(record);
         fresh.push(record);
       }
+      if (Array.isArray(payload.points)) {
+        for (const p of payload.points) {
+          if (!p || !p.id || state.points.some(x => x.id === p.id)) continue;
+          state.points.push({ ...p, recordIds: Array.isArray(p.recordIds) ? p.recordIds : [] });
+        }
+        sortPoints();
+      }
+      if (Array.isArray(payload.reviews)) {
+        for (const rv of payload.reviews) {
+          if (!rv || !rv.pointId || state.reviews.some(x => x.id === rv.id)) continue;
+          state.reviews.push(rv);
+        }
+      }
+      rebuildPoints();
       save(); renderDashboard(); await renderRecords();
       toast(fresh.length + ' 条家长档案记录已恢复');
       enqueueAi(fresh);
@@ -735,6 +1108,7 @@ document.querySelectorAll('[data-scroll]').forEach(b => b.onclick = () => docume
 
 ensureAiSetup();
 fillAiForm();
+rebuildPoints();
 renderDashboard();
 renderRecords();
 paintAiSetup();
