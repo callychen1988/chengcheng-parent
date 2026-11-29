@@ -87,6 +87,7 @@ button,input,textarea,select{font:inherit}button{cursor:pointer}
 .rbtn.half:hover{background:#f6eede;border-color:#e2caa2;color:#8a6a35}
 .rbtn.miss:hover{background:#f8e6e2;border-color:#e6bcb2;color:#9a5a48}
 .rbtn.ghost{border-style:dashed;color:#9aa295}
+.field-static{display:block;margin-top:6px;padding:9px 10px;border:1px dashed var(--line);border-radius:9px;font-size:13px;color:#5a655d;background:#faf8f2}.field-static em{display:block;margin-top:2px;font-style:normal;font-size:10.5px;color:#adb2a9}
 .review-date{padding:7px 10px;border:1px solid #cfd8cc;border-radius:9px;font-size:12.5px;color:var(--ink);background:#fff}
 
 /* ===== 知识点档案 ===== */
