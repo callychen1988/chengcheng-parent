@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software" data-radius="soft">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f1e9">
+  <meta name="description" content="澄澄的长期成长记录与家长陪伴系统">
+  <title>澄澄成长记录 · 家长端</title>
+  <link rel="stylesheet" href="parent.css">
+</head>
+<body>
+  <div class="parent-shell">
+    <header class="parent-header">
+      <div class="brand"><span class="brand-mark">澄</span><span><b>澄澄成长记录</b><small>家长端 · 长期陪伴</small></span></div>
+      <div class="header-actions"><span class="import-status" id="importStatus">尚未导入本周记录</span><button class="ghost-btn" id="importBtn">导入记录 / 档案</button><input id="importInput" type="file" accept=".ccgrowth,.ccparent,.json,application/json" hidden><button class="primary-btn" id="exportBtn">导出家长档案</button></div>
+    </header>
+    <main>
+      <section class="parent-hero" data-enter><div><span class="eyebrow">PARENT VIEW / 家长视角</span><h1>看见她正在怎样成长。</h1><p>这里不追踪分数，也不比较快慢。每周把澄澄的记录放进来，慢慢看见那些正在变稳定的地方。</p></div><div class="hero-stamp"><span id="recordCount">0</span><small>条成长记录</small></div></section>
+      <section class="section-block" id="dashboardSection"><div class="section-head"><div><span class="eyebrow">THIS WEEK / 本周</span><h2>先看最重要的三件事</h2></div><button class="text-link" data-scroll="recordsSection">查看全部记录 →</button></div><div class="metric-grid" id="metrics"></div><div class="insight-grid"><article class="insight-card warm"><span>本周发现</span><div id="weeklyFinding"></div></article><article class="insight-card sage"><span>下周建议</span><div id="nextSuggestion"></div></article><article class="insight-card quiet"><span>暂时不用担心</span><div id="noWorry"></div></article></div></section>
+      <section class="section-block" id="recordsSection"><div class="section-head"><div><span class="eyebrow">RECORDS / 记录</span><h2>逐条确认，不急着下结论 <small class="record-count-label" id="recordListCount">0 条</small></h2></div><div class="filter-tabs" role="tablist"><button class="active" data-filter="all">全部</button><button data-filter="pending">待确认</button><button data-filter="review">待复习</button></div></div><div class="record-list" id="recordList"></div></section>
+    </main>
+    <footer class="parent-footer"><span>澄澄的今天，帮助她记录；澄澄的成长记录，帮助家长理解。</span><span>记录只保存在这台电脑上</span></footer>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="parent.js"></script>
+</body>
+</html>
