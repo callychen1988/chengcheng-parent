@@ -413,6 +413,8 @@ function renderPoints() {
   const stats = document.getElementById('pointStats');
   const points = state.points.filter(p => !p.archived);
   const weekAgo = addDays(todayISO(), -7);
+  const dl = document.getElementById('pointOptions');
+  if (dl) dl.innerHTML = points.map(p => `<option value="${esc(p.name)}">${esc(p.subject)}${p.parent ? ' · ' + esc(p.parent) : ''}</option>`).join('');
   if (stats) {
     stats.innerHTML = `<span><b>${points.filter(p => p.mastery !== '已掌握').length}</b> 个在跟</span><span><b>${points.filter(p => p.mastery === '已掌握').length}</b> 个已掌握</span><span>本周新增 <b>${points.filter(p => p.firstSeen >= weekAgo).length}</b></span>`;
   }
@@ -616,6 +618,8 @@ function aiBodyHtml(record) {
   }
 
   const low = ai.confidence === 'low' || ai.confidence === 'medium';
+  const linked = pointOf(record);
+  const chipName = linked ? linked.name : ai.knowledge;
   const rows = [
     ai.see && ['题目', ai.see],
     ai.childAnswer && ['她写的', ai.childAnswer],
@@ -629,9 +633,8 @@ function aiBodyHtml(record) {
     <div class="ai-result">
       ${rows.map(([k, v]) => `<div class="ai-row"><span>${esc(k)}</span><p>${esc(v)}</p></div>`).join('')}
       <div class="ai-chips">
-        ${ai.knowledge ? `<span class="ai-chip">${esc(ai.knowledge)}</span>` : ''}
+        ${chipName ? `<span class="ai-chip">${esc(chipName)}</span>` : ''}
         ${ai.causeCategory ? `<span class="ai-chip ghost">${esc(ai.causeCategory)}</span>` : ''}
-        ${ai.nextDays ? `<span class="ai-chip ghost">${Number(ai.nextDays) || 3} 天后复习 · ${fmtDate(aiDaysLater(ai.nextDays))}</span>` : ''}
         ${low ? '<span class="ai-chip warn">不太确定，务必对照照片</span>' : ''}
       </div>
       ${ai.note ? `<div class="ai-note">${esc(ai.note)}</div>` : ''}
@@ -736,7 +739,6 @@ function applyAiFields(card, record, force) {
   let changed = false;
   if (ai.knowledge && (force || !record.knowledge)) { record.knowledge = ai.knowledge; changed = true; }
   if (AI_ERROR_TYPES.includes(ai.causeCategory) && (force || !record.errorType)) { record.errorType = ai.causeCategory; changed = true; }
-  if (ai.nextDays && (force || !record.reviewDate)) { record.reviewDate = aiDaysLater(ai.nextDays); changed = true; }
   if (changed) { ai.filledAt = new Date().toISOString(); save(); }
   if (card) syncFieldsToCard(card, record);
   return changed;
@@ -793,6 +795,7 @@ function bindAi(card, record) {
 let currentFilter = 'all';
 
 function recordCardHtml(r) {
+  const linked = pointOf(r);
   return `<article class="record-card" data-id="${esc(r.id)}">
     <div class="record-top">
       <div class="record-subject"><h3>${esc(r.subject)}</h3><span class="record-date">${esc(r.date || '日期未记')}</span></div>
@@ -807,14 +810,13 @@ function recordCardHtml(r) {
     </div>
     ${aiBlockHtml(r)}
     <div class="record-fields">
-      <label>知识点<input data-field="knowledge" value="${esc(r.knowledge || classify(r))}" placeholder="例如：单位 1"></label>
+      <label>知识点<input data-field="knowledge" list="pointOptions" value="${esc(r.knowledge || '')}" placeholder="例如：单位 1"></label>
       <label>错误类型<select data-field="errorType"><option value="">暂不确定</option>${['审题', '概念', '方法', '计算', '表达'].map(x => `<option ${r.errorType === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
       <label>当前状态<select data-field="status">${['待确认', '待复习', '观察中', '基本掌握', '已掌握'].map(x => `<option ${r.status === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
-      <label>下次复习<input data-field="reviewDate" type="date" value="${esc(r.reviewDate || '')}"></label>
+      <label>下次复习<span class="field-static">${linked ? esc(fmtDate(linked.nextReview)) : '未排期'}<em>${linked ? '按知识点统一安排' : '先在下方档案里建知识点'}</em></span></label>
       <label class="wide">家长观察<textarea data-field="parentNote" placeholder="例如：她已经能在提示后先圈出总数…">${esc(r.parentNote || '')}</textarea></label>
     </div>
     <div class="record-actions">
-      <button data-suggest>采用初步归类：${esc(classify(r))}</button>
       <button class="save-record" data-save>保存家长确认</button>
     </div>
   </article>`;
@@ -851,10 +853,6 @@ async function renderRecords(filter = 'all') {
       const blob = await getMedia(r.audioId);
       if (blob) { const audio = document.createElement('audio'); audio.controls = true; audio.src = URL.createObjectURL(blob); media.appendChild(audio); }
     }
-    card.querySelector('[data-suggest]').onclick = () => {
-      card.querySelector('[data-field="knowledge"]').value = classify(r);
-      toast('已放入初步归类，请确认后保存');
-    };
     card.querySelector('[data-save]').onclick = () => {
       const before = r.knowledge;
       card.querySelectorAll('[data-field]').forEach(input => { r[input.dataset.field] = input.value; });
