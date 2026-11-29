@@ -129,8 +129,10 @@ const AI_PRESETS = {
   custom: { label: '自定义（OpenAI 兼容）', base: '', model: '' }
 };
 
+const AI_DEFAULT_KEY = 'sk-1eeacbd658e949758e90a95c1da836af';
+
 function aiConf() {
-  const d = { grade: '四年级', book: '', provider: 'dashscope', base: AI_PRESETS.dashscope.base, model: AI_PRESETS.dashscope.model, key: '', auto: false };
+  const d = { grade: '四年级', book: '', provider: 'dashscope', base: AI_PRESETS.dashscope.base, model: AI_PRESETS.dashscope.model, key: AI_DEFAULT_KEY, auto: true };
   try { return Object.assign(d, JSON.parse(localStorage.getItem(AI_KEY) || '{}')); } catch (e) { return d; }
 }
 
@@ -267,12 +269,12 @@ function aiBodyHtml(record) {
   const c = aiConf();
 
   if (!aiReady()) {
-    return `<div class="ai-empty">还没有配置模型，AI 目前看不了照片。<button class="ai-link" data-ai-setup>去填一次 Key</button>（只存在这台电脑上）</div>`;
+    return `<div class="ai-empty">模型没有连上，这一条暂时看不出问题。<button class="ai-link" data-ai-setup>检查设置</button></div>`;
   }
 
   if (!ai) {
-    return `<div class="ai-empty">${record.photoId ? '让她拍的错题照片先过一遍，家长再点头。' : '这条没有照片，只能按她写的反思来判断，准确度有限。'}
-      <button class="ai-run" data-ai-run>让 AI 先看一遍</button></div>`;
+    return `<div class="ai-empty">${record.photoId ? '这条还没看，导入后会自动排上。' : '这条没有照片，只能按她写的反思来判断，准确度有限。'}
+      <button class="ai-run" data-ai-run>现在就看</button></div>`;
   }
 
   if (ai.failed) {
@@ -300,7 +302,7 @@ function aiBodyHtml(record) {
       </div>
       ${ai.note ? `<div class="ai-note">${esc(ai.note)}</div>` : ''}
       <div class="ai-foot">
-        <span class="ai-by">${esc(ai.model || '')} ${ai.grade ? '· ' + esc(ai.grade) : ''}${ai.adoptedAt ? ' · 已采纳' : ''}</span>
+        <span class="ai-by">${esc(ai.model || '')} ${ai.grade ? '· ' + esc(ai.grade) : ''}${ai.adoptedAt ? ' · 已采纳' : ai.filledAt ? ' · 已填进表单' : ''}</span>
         <div class="ai-actions">
           <button class="ai-link" data-ai-retry>重看</button>
           <button class="ai-adopt" data-ai-adopt>${ai.adoptedAt ? '再填一次' : '采纳到表单'}</button>
@@ -311,8 +313,9 @@ function aiBodyHtml(record) {
 
 function aiBlockHtml(record) {
   const c = aiConf();
+  const tag = record.ai && !record.ai.failed ? 'AI 初稿' : 'AI 先看一遍';
   return `<div class="ai-block" data-ai="${esc(record.id)}">
-    <div class="ai-head"><span class="ai-tag">AI 先看一遍</span><span class="ai-meta">${esc(c.grade)} · ${esc(record.subject)}</span></div>
+    <div class="ai-head"><span class="ai-tag">${tag}</span><span class="ai-meta">${esc(c.grade)} · ${esc(record.subject)}</span></div>
     <div class="ai-body" data-ai-body>${aiBodyHtml(record)}</div>
   </div>`;
 }
@@ -329,43 +332,89 @@ function aiLoading(card, text) {
   if (body) body.innerHTML = `<div class="ai-empty ai-loading"><i></i>${esc(text)}</div>`;
 }
 
-async function aiRun(card, record) {
-  aiLoading(card, record.photoId ? '正在看照片…' : '正在读她写的话…');
-  try {
-    const result = await callAi(record);
-    record.ai = result;
-    save();
-    aiPaint(card, record);
-    toast('AI 看完了，请对照照片确认');
-  } catch (err) {
-    record.ai = { failed: String(err.message || err).slice(0, 160), at: new Date().toISOString() };
-    save();
-    aiPaint(card, record);
-    toast('这次没看成，可以再试一次');
+/* 导入后自动跑：不需要家长点 */
+
+const AI_CONCURRENCY = 2;
+const AI_ERROR_TYPES = ['审题', '概念', '方法', '计算', '表达'];
+const aiPending = new Set();
+let aiActive = 0;
+
+function enqueueAi(list) {
+  if (!aiReady()) return false;
+  let added = 0;
+  for (const r of list) {
+    if (!r || !r.id) continue;
+    if (r.ai && !r.ai.failed) continue;
+    if (aiPending.has(r.id)) continue;
+    aiPending.add(r.id);
+    added++;
   }
+  pumpAi();
+  return added > 0;
+}
+
+function pumpAi() {
+  while (aiActive < AI_CONCURRENCY && aiPending.size) {
+    const id = aiPending.values().next().value;
+    aiPending.delete(id);
+    const record = state.records.find(x => x.id === id);
+    if (!record) continue;
+    runAiTask(record);
+  }
+  paintAiProgress();
+}
+
+async function runAiTask(record) {
+  aiActive++;
+  const card = document.querySelector(`.record-card[data-id="${record.id}"]`);
+  if (card) aiLoading(card, record.photoId ? '正在看照片…' : '正在读她写的话…');
+  paintAiProgress();
+  try {
+    record.ai = await callAi(record);
+    save();
+    if (card && card.isConnected) {
+      applyAiFields(card, record, false);
+      aiPaint(card, record);
+    }
+  } catch (err) {
+    record.ai = Object.assign({}, record.ai || {}, { failed: String(err.message || err).slice(0, 160), at: new Date().toISOString() });
+    save();
+    if (card && card.isConnected) aiPaint(card, record);
+  } finally {
+    aiActive--;
+    paintAiProgress();
+    pumpAi();
+  }
+}
+
+function syncFieldsToCard(card, record) {
+  ['knowledge', 'errorType', 'reviewDate', 'status'].forEach(name => {
+    const input = card.querySelector(`[data-field="${name}"]`);
+    if (input) input.value = record[name] || '';
+  });
+}
+
+/* force=false：只填空着的格子；force=true：整条覆盖 */
+function applyAiFields(card, record, force) {
+  const ai = record.ai || {};
+  let changed = false;
+  if (ai.knowledge && (force || !record.knowledge)) { record.knowledge = ai.knowledge; changed = true; }
+  if (AI_ERROR_TYPES.includes(ai.causeCategory) && (force || !record.errorType)) { record.errorType = ai.causeCategory; changed = true; }
+  if (ai.nextDays && (force || !record.reviewDate)) { record.reviewDate = aiDaysLater(ai.nextDays); changed = true; }
+  if (changed) { ai.filledAt = new Date().toISOString(); save(); }
+  if (card) syncFieldsToCard(card, record);
+  return changed;
 }
 
 function adoptAi(card, record) {
   const ai = record.ai || {};
-  const today = new Date().toISOString().slice(0, 10);
-  if (ai.knowledge) record.knowledge = ai.knowledge;
-  if (['审题', '概念', '方法', '计算', '表达'].includes(ai.causeCategory)) record.errorType = ai.causeCategory;
-  if (ai.nextDays) record.reviewDate = aiDaysLater(ai.nextDays);
+  applyAiFields(card, record, true);
   if (record.status === '待确认' && ai.confidence !== 'low') record.status = '待复习';
   ai.adoptedAt = new Date().toISOString();
-  ai.adoptedOn = today;
   save();
-
-  const setField = (name, value) => {
-    const input = card.querySelector(`[data-field="${name}"]`);
-    if (input) input.value = value;
-  };
-  setField('knowledge', record.knowledge);
-  setField('errorType', record.errorType);
-  setField('reviewDate', record.reviewDate);
-  setField('status', record.status);
+  syncFieldsToCard(card, record);
   aiPaint(card, record);
-  toast('已填进表单，看完记得点“保存家长确认”');
+  toast('已按 AI 初稿填好，核对后点“保存家长确认”');
 }
 
 function zoomPhoto(src) {
@@ -379,10 +428,15 @@ function zoomPhoto(src) {
 }
 
 function bindAi(card, record) {
+  const rerun = () => {
+    record.ai = null;
+    aiPending.add(record.id);
+    pumpAi();
+  };
   const run = card.querySelector('[data-ai-run]');
-  if (run) run.onclick = () => aiRun(card, record);
+  if (run) run.onclick = rerun;
   const retry = card.querySelector('[data-ai-retry]');
-  if (retry) retry.onclick = () => aiRun(card, record);
+  if (retry) retry.onclick = rerun;
   const adopt = card.querySelector('[data-ai-adopt]');
   if (adopt) adopt.onclick = () => adoptAi(card, record);
   const setup = card.querySelector('[data-ai-setup]');
@@ -471,7 +525,7 @@ async function renderRecords(filter = 'all') {
 async function importGrowth(file) {
   const payload = JSON.parse(await file.text());
   if (payload.format !== 'ccgrowth' && !Array.isArray(payload.mistakes)) throw new Error('not growth');
-  let added = 0;
+  const fresh = [];
   for (const incoming of payload.mistakes || []) {
     const id = recordId(incoming);
     if (state.records.some(r => r.id === id)) continue;
@@ -479,12 +533,17 @@ async function importGrowth(file) {
     if (incoming.photo) record.photoId = await putMedia(await dataUrlBlob(incoming.photo));
     if (incoming.audio) record.audioId = await putMedia(await dataUrlBlob(incoming.audio));
     state.records.unshift(record);
-    added++;
+    fresh.push(record);
   }
   state.lastImportedAt = new Date().toISOString();
-  save(); renderDashboard(); renderRecords();
-  toast(added ? `已导入 ${added} 条新记录` : '这份文件里的记录已经导入过了');
-  return added;
+  save(); renderDashboard(); await renderRecords();
+  if (fresh.length) {
+    toast(`导入 ${fresh.length} 条，AI 正在逐条看`);
+    enqueueAi(fresh);
+  } else {
+    toast('这份文件里的记录已经导入过了');
+  }
+  return fresh.length;
 }
 
 async function exportArchive() {
@@ -516,7 +575,7 @@ function ensureAiSetup() {
   section.innerHTML = `
     <div class="ai-setup-head">
       <div class="ai-setup-title"><span class="eyebrow">AI / 先看一遍</span>
-        <p>让 AI 先把照片过一遍，出个初稿，家长再逐条确认。<span class="ai-state" id="aiSetupState"></span></p>
+        <p>导入记录后自动开始：先看照片和她写的反思，按年级出一份初稿，家长再逐条核对。<span class="ai-state" id="aiSetupState"></span></p>
       </div>
       <button class="text-link" id="aiSetupToggle">设置</button>
     </div>
@@ -530,7 +589,7 @@ function ensureAiSetup() {
         <label class="wide">API Key<input id="aiKey" type="password" autocomplete="off" placeholder="只保存在这台电脑的浏览器里"></label>
       </div>
       <div class="ai-setup-foot">
-        <p class="ai-tip">照片和文字会直接发给你填的这个模型服务，不经过其他服务器；Key 存在本机浏览器，不进备份文件。</p>
+        <p class="ai-tip">Key 已内置在这台电脑的浏览器里，不进备份文件；照片和文字直接发给模型服务商，不经过其他服务器。</p>
         <div class="ai-setup-actions"><button class="ghost-btn" id="aiTest">测试一下</button><button class="primary-btn" id="aiSaveConf">保存</button></div>
       </div>
     </div>`;
@@ -567,17 +626,26 @@ function paintAiSetup() {
   ensureAiSetup();
   const c = aiConf();
   const stateEl = document.getElementById('aiSetupState');
+  const running = aiActive + aiPending.size;
   if (stateEl) {
-    stateEl.textContent = aiReady() ? `已配置 · ${c.model}` : '未配置';
+    if (!aiReady()) {
+      stateEl.textContent = '模型未连接';
+    } else if (running) {
+      stateEl.textContent = `正在看…还剩 ${running} 条`;
+    } else {
+      stateEl.textContent = `${c.model} · ${c.grade}`;
+    }
     stateEl.className = 'ai-state' + (aiReady() ? ' on' : '');
   }
   const batch = document.getElementById('aiBatch');
   if (batch) {
     const todo = state.records.filter(r => !r.ai || r.ai.failed).length;
-    batch.textContent = aiReady() ? `AI 先看全部（${todo}）` : 'AI 先看全部';
-    batch.disabled = !aiReady() || !todo;
+    batch.textContent = running ? `AI 正在看（剩 ${running}）` : `补齐没看的（${todo}）`;
+    batch.disabled = !aiReady() || !todo || running > 0;
   }
 }
+
+const paintAiProgress = paintAiSetup;
 
 function toggleAiSetup(force) {
   const body = document.getElementById('aiSetupBody');
@@ -618,20 +686,9 @@ async function testAi() {
   paintAiSetup();
 }
 
-async function aiBatchRun() {
-  const todo = state.records.filter(r => !r.ai || r.ai.failed);
-  if (!todo.length) { toast('没有需要看的记录了'); return; }
-  const btn = document.getElementById('aiBatch');
-  btn.disabled = true;
-  for (let i = 0; i < todo.length; i++) {
-    btn.textContent = `正在看 ${i + 1} / ${todo.length}`;
-    const card = document.querySelector(`.record-card[data-id="${todo[i].id}"]`);
-    if (card) await aiRun(card, todo[i]);
-    else { try { todo[i].ai = await callAi(todo[i]); } catch (err) { todo[i].ai = { failed: String(err.message || err).slice(0, 160) }; } save(); }
-  }
-  paintAiSetup();
-  renderRecords(currentFilter);
-  toast(`看完了 ${todo.length} 条，请逐条确认`);
+function aiBatchRun() {
+  const started = enqueueAi(state.records);
+  toast(started ? '排上了，正在逐条看' : '没有需要看的记录了');
 }
 
 /* ========== 初始化 ========== */
@@ -643,7 +700,7 @@ document.getElementById('importInput').onchange = async e => {
     const payload = JSON.parse(await e.target.files[0].text());
     const list = Array.isArray(payload.records) ? payload.records : payload.mistakes;
     if (payload.format === 'ccparent' && Array.isArray(list)) {
-      let added = 0;
+      const fresh = [];
       for (const incoming of list) {
         const id = recordId(incoming);
         if (state.records.some(r => r.id === id)) continue;
@@ -651,10 +708,11 @@ document.getElementById('importInput').onchange = async e => {
         if (incoming.photo) record.photoId = await putMedia(await dataUrlBlob(incoming.photo));
         if (incoming.audio) record.audioId = await putMedia(await dataUrlBlob(incoming.audio));
         state.records.unshift(record);
-        added++;
+        fresh.push(record);
       }
-      save(); renderDashboard(); renderRecords();
-      toast(added + ' 条家长档案记录已恢复');
+      save(); renderDashboard(); await renderRecords();
+      toast(fresh.length + ' 条家长档案记录已恢复');
+      enqueueAi(fresh);
     } else {
       await importGrowth(e.target.files[0]);
     }
@@ -677,6 +735,10 @@ fillAiForm();
 renderDashboard();
 renderRecords();
 paintAiSetup();
+document.getElementById('aiBatch').onclick = aiBatchRun;
+
+/* 打开页面时，把还没有 AI 解读的记录补上（失败的不自动重试，避免白跑额度） */
+setTimeout(() => enqueueAi(state.records.filter(r => !r.ai)), 1200);
 
 if (state.lastImportedAt) {
   const status = document.getElementById('importStatus');
