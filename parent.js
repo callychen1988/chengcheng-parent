@@ -123,6 +123,7 @@ function syncRecordCount() {
 /* ========== AI 配置 ========== */
 
 const AI_PRESETS = {
+  deepseek: { label: 'DeepSeek · V4.1 Flash（能看图）', base: 'https://api.deepseek.com/chat/completions', model: 'deepseek-flash' },
   dashscope: { label: '阿里百炼 · qwen-vl-max', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', model: 'qwen-vl-max' },
   siliconflow: { label: '硅基流动 · Qwen2.5-VL', base: 'https://api.siliconflow.cn/v1/chat/completions', model: 'Qwen/Qwen2.5-VL-72B-Instruct' },
   ark: { label: '火山方舟 · 豆包视觉', base: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', model: 'doubao-1-5-vision-pro-32k-250115' },
@@ -132,7 +133,7 @@ const AI_PRESETS = {
 const AI_DEFAULT_KEY = 'sk-1eeacbd658e949758e90a95c1da836af';
 
 function aiConf() {
-  const d = { grade: '四年级', book: '', provider: 'dashscope', base: AI_PRESETS.dashscope.base, model: AI_PRESETS.dashscope.model, key: AI_DEFAULT_KEY, auto: true };
+  const d = { grade: '四年级', book: '', provider: 'deepseek', base: AI_PRESETS.deepseek.base, model: AI_PRESETS.deepseek.model, key: AI_DEFAULT_KEY, auto: true };
   try { return Object.assign(d, JSON.parse(localStorage.getItem(AI_KEY) || '{}')); } catch (e) { return d; }
 }
 
@@ -315,7 +316,7 @@ function aiBlockHtml(record) {
   const c = aiConf();
   const tag = record.ai && !record.ai.failed ? 'AI 初稿' : 'AI 先看一遍';
   return `<div class="ai-block" data-ai="${esc(record.id)}">
-    <div class="ai-head"><span class="ai-tag">${tag}</span><span class="ai-meta">${esc(c.grade)} · ${esc(record.subject)}</span></div>
+    <div class="ai-head"><span class="ai-tag" data-ai-tag>${tag}</span><span class="ai-meta">${esc(c.grade)} · ${esc(record.subject)}</span></div>
     <div class="ai-body" data-ai-body>${aiBodyHtml(record)}</div>
   </div>`;
 }
@@ -324,6 +325,8 @@ function aiPaint(card, record) {
   const body = card.querySelector('[data-ai-body]');
   if (!body) return;
   body.innerHTML = aiBodyHtml(record);
+  const tag = card.querySelector('[data-ai-tag]');
+  if (tag) tag.textContent = record.ai && !record.ai.failed ? 'AI 初稿' : 'AI 先看一遍';
   bindAi(card, record);
 }
 
@@ -618,7 +621,7 @@ function ensureAiSetup() {
 function fillAiForm() {
   const c = aiConf();
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-  set('aiGrade', c.grade); set('aiBook', c.book || ''); set('aiProvider', c.provider || 'dashscope');
+  set('aiGrade', c.grade); set('aiBook', c.book || ''); set('aiProvider', c.provider || 'deepseek');
   set('aiBase', c.base || ''); set('aiModel', c.model || ''); set('aiKey', c.key || '');
 }
 
