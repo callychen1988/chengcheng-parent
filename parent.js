@@ -478,7 +478,7 @@ function aiSystemPrompt() {
   const c = aiConf();
   return [
     `你是一位带过很多小学${c.grade}孩子的老师。家长会把孩子的一次错题（作业照片 + 孩子自己的反思）给你看。`,
-    '你的任务不是评判孩子，而是帮家长看懂四件事：这道题在考什么、她具体卡在哪一步、这个错放在这个年龄算不算正常、家长接下来该问哪一句话。',
+    '你的任务不是评判孩子，而是帮家长看懂四件事：这道题在考什么、她具体卡在哪一步、这个错放在这个年龄算不算正常、家长接下来该问哪一句话；然后再说清楚家长可以怎么帮他。',
     '规则：',
     '1. 只依据照片和孩子写下的文字。看不清就明说，绝对不要编造题目内容或编造她的答案。',
     `2. 用小学${c.grade}的课标语言解释，不要套用更高年级的概念，也不要超纲。`,
@@ -486,6 +486,7 @@ function aiSystemPrompt() {
     '4. 判断这个错在这个年级属于：常见 / 偶发 / 需要专门补。',
     '5. 不要用“粗心”“不认真”这种空话，要说出具体动作（例如：没先圈出条件、竖式没写进位、句子缺主语）。',
     '6. 给家长一句可以直接问出口的话，不要给长篇讲解。',
+    '7. 在前面的分析之后，再给家长 2-3 步“可以怎么帮”：每一步都是家长具体能做的一个动作，从今晚就能做的开始，最后一步说明怎么看出他真会了。不要写“多练习”“认真听讲”这类空话；也不要让家长直接把答案或全过程讲给他听，要让他自己动口、动手。',
     '只输出一个 JSON 对象，不要任何解释文字、不要代码块。'
   ].join('\n');
 }
@@ -520,6 +521,7 @@ function aiUserPrompt(record) {
     ' "point":"从上面清单里选的原名（≤10字）；清单里确实没有，才写新名称",',
     ' "pointParent":"上级类别，例如 分数应用题（≤10字，可留空）",',
     ' "ask":"家长可以直接问出口的一句话（≤28字）",',
+    ' "help":["第一件今晚就能做的事（≤28字，一个具体动作）","第二件带他做的事（≤28字）","怎么看出他真会了（≤28字）"],',
     ' "nextDays":3,',
     ' "confidence":"high 或 medium 或 low",',
     ' "note":"看不清或不是作业时，在这里说明；否则留空"}'
@@ -620,14 +622,25 @@ function aiBodyHtml(record) {
   const low = ai.confidence === 'low' || ai.confidence === 'medium';
   const linked = pointOf(record);
   const chipName = linked ? linked.name : ai.knowledge;
+  const helpList = (Array.isArray(ai.help) ? ai.help : (ai.help ? [ai.help] : [])).map(x => String(x || '').trim()).filter(Boolean).slice(0, 4);
+  const hasHelp = helpList.length > 0;
+  const askLine = ai.ask ? `先这样问：“${ai.ask}”` : '';
   const rows = [
     ai.see && ['题目', ai.see],
     ai.childAnswer && ['她写的', ai.childAnswer],
     ai.correct && ['应该', ai.correct],
     ai.stuck && ['卡在', ai.stuck],
     (ai.gradeFit || ai.normality) && ['年级判断', [ai.gradeFit, ai.normality].filter(Boolean).join(' · ')],
-    ai.ask && ['先这样问', `“${ai.ask}”`]
+    (!hasHelp && askLine) && ['先这样问', `“${ai.ask}”`]
   ].filter(Boolean);
+
+  const helpHtml = hasHelp
+    ? `<div class="ai-help">
+        <div class="ai-help-title">家长可以怎么帮</div>
+        ${askLine ? `<p class="ai-help-ask">${esc(askLine)}</p>` : ''}
+        <ol>${helpList.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
+      </div>`
+    : (aiReady() ? `<div class="ai-help ai-help-old"><span>这条是之前看的，还没有“怎么帮”。</span><button class="ai-link" data-ai-retry>补看</button></div>` : '');
 
   return `
     <div class="ai-result">
@@ -638,6 +651,7 @@ function aiBodyHtml(record) {
         ${low ? '<span class="ai-chip warn">不太确定，务必对照照片</span>' : ''}
       </div>
       ${ai.note ? `<div class="ai-note">${esc(ai.note)}</div>` : ''}
+      ${helpHtml}
       <div class="ai-foot">
         <span class="ai-by">${esc(ai.model || '')} ${ai.grade ? '· ' + esc(ai.grade) : ''}${ai.adoptedAt ? ' · 已采纳' : ai.filledAt ? ' · 已填进表单' : ''}</span>
         <div class="ai-actions">
